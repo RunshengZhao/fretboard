@@ -1,9 +1,27 @@
 const NOTE_NAMES_SHARP = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B'];
 const NOTE_NAMES_FLAT  = ['C', 'D♭', 'D', 'E♭', 'E', 'F', 'G♭', 'G', 'A♭', 'A', 'B♭', 'B'];
-let accidentalMode = 'sharp';
+let accidentalMode = 'flat';
+// Declared early because render() (called during init) reads them
+let playbackState = 'stopped'; // 'stopped' | 'playing' | 'paused'
+let voiceLeadingEnabled = false;
 let quizActive = false;
 let quizSelectedModes; // initialized after COLLECTIONS is defined
-let selectedPosition = null; // null = show all, or 1..N for a specific position
+let selectedPosition = null;  // null = show all, or 1..N for a specific position
+let chordProgression = [];    // { slots: [{ beat, chordName, root, noteCount, collectionKey, degreeIndex, useFlat }] } per bar
+let focusedBar = null;        // 1..N bar the user clicked to preview, null = none
+let focusedSlot = 0;          // slot index within the focused bar
+let isPlaybackChange = false; // true while dropdowns are updated programmatically
+let fineBar = null;           // bar number with Fine marker (from import), null = none
+let dacapoBar = null;         // bar number with D.C. marker, null = none
+let isPlayingDaCapo = false;  // true during the D.C. repeat pass
+let toCodaBar = null;         // bar with the "To Coda" sign (jump-from on the coda pass)
+let codaBar = null;           // bar with the "Coda" sign (jump-to target)
+let codaArmed = false;        // true after a D.C. al Coda jump-back; enables the To Coda jump
+let repeatStartBar = null;    // bar number with forward repeat marker
+let repeatEndBar = null;      // bar number with backward repeat marker
+let firstEndingBars = new Set();   // bar numbers in the 1st ending bracket
+let secondEndingBars = new Set();  // bar numbers in the 2nd ending bracket
+let endingPass = 1;           // 1 = first time through (1st ending), 2 = second time (2nd ending)
 const INTERVAL_NAMES = ['1', '♭2', '2', '♭3', '3', '4', '♭5', '5', '♭6', '6', '♭7', '7'];
 const TOTAL_FRETS = 22;
 
@@ -281,13 +299,12 @@ function populateSelect(sel, options) {
 
 function populateNoteDropdowns() {
   const names = getNoteNames();
-  // Only rebuild root select (tuning selects handled by buildTuningControls)
   const sel = document.getElementById('root');
   const current = sel.value;
   sel.innerHTML = '';
   populateSelect(sel, names.map((n, i) => [i, n]));
   sel.value = current;
-  // Rebuild tuning controls to reflect new accidental names
+
   buildTuningControls();
 }
 
@@ -438,8 +455,8 @@ populateNoteDropdowns(); // builds root select + tuning controls
 populatePresetSelect();
 populateNoteCountSelect();
 
-document.getElementById('note-count').addEventListener('change', populateCollectionSelect);
-document.getElementById('collection').addEventListener('change', populateModeSelect);
+document.getElementById('note-count').addEventListener('change', () => { populateCollectionSelect(); saveFocusedBar(); });
+document.getElementById('collection').addEventListener('change', () => { populateModeSelect(); saveFocusedBar(); });
 
 // Defaults: Heptatonic → Major → Ionian, Root = C, Display = Letter Names
 document.getElementById('root').value = 0;
@@ -586,12 +603,10 @@ function populatePositionSelect() {
 
 // --- Rendering ---
 
-function render() {
-  const { collection, degreeIndex } = getCurrentSelection();
-  if (!collection) return;
-
-  const root = parseInt(document.getElementById('root').value);
-  const displayMode = document.getElementById('display').value;
+// Build one fretboard grid (single scale) into the given element.
+// vlOpts (optional): { compareSet, otherClass } — notes shared with compareSet get
+// 'vl-common' (blue), the rest get otherClass ('vl-leave' red / 'vl-come' green); no root accent.
+function buildBoard(fretboard, root, collection, degreeIndex, displayMode, activePos, vlOpts) {
   const scaleIntervals = getModeIntervals(collection.intervals, degreeIndex);
   const names = getNoteNames();
 
@@ -603,20 +618,7 @@ function render() {
     scaleIntervals.forEach((iv, idx) => { intervalLabelMap[iv] = modeLabelParts[idx]; });
   }
 
-  populatePositionSelect();
-
-  // Compute active position once for the entire render
-  let activePos = null;
-  if (selectedPosition !== null && collection.noteCount !== 'chromatic') {
-    const positions = computePositions(collection, degreeIndex, root, currentTunings);
-    activePos = positions.find(p => p.degree === selectedPosition) || null;
-  }
-
-  const fretboard = document.getElementById('fretboard');
   fretboard.innerHTML = '';
-  const fretboardWrapper = document.querySelector('.fretboard-wrapper');
-  fretboardWrapper.classList.toggle('position-focus', Boolean(activePos));
-
   const cols = TOTAL_FRETS + 1; // 0 through 22
   fretboard.style.gridTemplateColumns = `repeat(${cols}, 52px)`;
 
@@ -650,26 +652,34 @@ function render() {
       const noteDiv = document.createElement('div');
       noteDiv.className = 'note';
 
-      // Position filtering
-      const inPosition = !activePos || isNoteInPosition(fret, activePos);
-      const outOfPosition = activePos && (isRoot || inScale) && !inPosition;
-      if (activePos && !inPosition) {
-        cellDiv.classList.add('out-of-position-cell');
-      }
+      if (vlOpts) {
+        // Voice-leading: common notes blue, changed notes colored; no root accent
+        if (inScale) {
+          noteDiv.classList.add(vlOpts.compareSet.has(pitch) ? 'vl-common' : vlOpts.otherClass);
+        } else if (collection.noteCount !== 'chromatic') {
+          noteDiv.classList.add('hidden');
+        }
+      } else {
+        // Position filtering
+        const inPosition = !activePos || isNoteInPosition(fret, activePos);
+        const outOfPosition = activePos && (isRoot || inScale) && !inPosition;
+        if (activePos && !inPosition) {
+          cellDiv.classList.add('out-of-position-cell');
+        }
 
-      if (isRoot) {
-        noteDiv.classList.add('is-root');
-        if (outOfPosition) noteDiv.classList.add('out-of-position');
-      } else if (inScale) {
-        noteDiv.classList.add('in-scale');
-        if (outOfPosition) noteDiv.classList.add('out-of-position');
-      } else if (collection.noteCount !== 'chromatic') {
-        noteDiv.classList.add('hidden');
+        if (isRoot) {
+          noteDiv.classList.add('is-root');
+          if (outOfPosition) noteDiv.classList.add('out-of-position');
+        } else if (inScale) {
+          noteDiv.classList.add('in-scale');
+          if (outOfPosition) noteDiv.classList.add('out-of-position');
+        } else if (collection.noteCount !== 'chromatic') {
+          noteDiv.classList.add('hidden');
+        }
       }
 
       noteDiv.textContent = label;
       cellDiv.appendChild(noteDiv);
-
       fretboard.appendChild(cellDiv);
     }
   }
@@ -686,6 +696,83 @@ function render() {
       markerDiv.appendChild(dot);
     }
     fretboard.appendChild(markerDiv);
+  }
+}
+
+function render() {
+  const { collection, degreeIndex } = getCurrentSelection();
+  if (!collection) return;
+
+  const root = parseInt(document.getElementById('root').value);
+  const displayMode = document.getElementById('display').value;
+
+  populatePositionSelect();
+
+  // Voice-leading: show the current scale and the next scale on two separate boards
+  const vlActive = voiceLeadingEnabled && playbackState === 'playing';
+
+  // Position focus only applies to the single-board (non-VL) view
+  let activePos = null;
+  if (!vlActive && selectedPosition !== null && collection.noteCount !== 'chromatic') {
+    const positions = computePositions(collection, degreeIndex, root, currentTunings);
+    activePos = positions.find(p => p.degree === selectedPosition) || null;
+  }
+
+  // Compute current/next pitch-class sets for voice-leading comparison
+  document.body.classList.toggle('vl-two-boards', vlActive);
+  let curSet = null, nextSlot = null, nextColl = null, nextSet = null;
+  if (vlActive) {
+    curSet = new Set(getModeIntervals(collection.intervals, degreeIndex).map(iv => (root + iv) % 12));
+    nextSlot = getNextSlot();
+    nextColl = nextSlot ? COLLECTIONS.find(c => c.key === nextSlot.collectionKey) : null;
+    nextSet = nextColl ? slotPitchSet(nextSlot) : curSet;
+  }
+
+  const topEl = document.getElementById('fretboard');
+  const bottomEl = document.getElementById('fretboard-next');
+  const topWrap = document.querySelector('.fretboard-wrapper');
+  const bottomWrap = document.getElementById('fretboard-next-wrapper');
+  const topLabel = document.getElementById('board-label-current');
+  const bottomLabel = document.getElementById('board-label-next');
+
+  if (!vlActive) {
+    // Single-board view
+    topWrap.classList.toggle('position-focus', Boolean(activePos));
+    topWrap.classList.remove('vl-current');
+    bottomWrap.classList.remove('vl-current');
+    topLabel.classList.remove('vl-now-label');
+    bottomLabel.classList.remove('vl-now-label');
+    buildBoard(topEl, root, collection, degreeIndex, displayMode, activePos, null);
+    return;
+  }
+
+  // Two-board view: current scale stays on whichever board it's on; only the highlight moves
+  topWrap.classList.remove('position-focus');
+  const curTop = vlCurrentBoard === 'top';
+  const curEl = curTop ? topEl : bottomEl;
+  const nxtEl = curTop ? bottomEl : topEl;
+  const curWrap = curTop ? topWrap : bottomWrap;
+  const nxtWrap = curTop ? bottomWrap : topWrap;
+  const curLabel = curTop ? topLabel : bottomLabel;
+  const nxtLabel = curTop ? bottomLabel : topLabel;
+
+  // Current scale: shared notes blue, leaving notes red
+  buildBoard(curEl, root, collection, degreeIndex, displayMode, null,
+    { compareSet: nextSet, otherClass: 'vl-leave' });
+  curWrap.classList.add('vl-current');
+  nxtWrap.classList.remove('vl-current');
+  curLabel.classList.add('vl-now-label');
+  nxtLabel.classList.remove('vl-now-label');
+  const curSlot = getActiveSlot();
+  if (curSlot) curLabel.textContent = `▶ NOW — ${getScaleName(curSlot)}`;
+
+  // Next scale: shared notes blue, coming notes green
+  if (nextColl) {
+    buildBoard(nxtEl, nextSlot.root, nextColl, nextSlot.degreeIndex, displayMode, null,
+      { compareSet: curSet, otherClass: 'vl-come' });
+    nxtLabel.textContent = `Next — ${getScaleName(nextSlot)}`;
+  } else {
+    nxtLabel.textContent = '';
   }
 }
 
@@ -720,7 +807,10 @@ accidentalBtn.addEventListener('click', () => {
 // --- Event listeners ---
 
 ['root', 'mode', 'display'].forEach(id => {
-  document.getElementById(id).addEventListener('change', render);
+  document.getElementById(id).addEventListener('change', () => {
+    render();
+    if (id !== 'display') saveFocusedBar();
+  });
 });
 
 document.getElementById('position').addEventListener('change', () => {
@@ -1002,5 +1092,954 @@ document.getElementById('quiz-mode-btn').addEventListener('click', toggleQuizDro
 document.addEventListener('click', closeQuizDropdown);
 document.getElementById('quiz-randomize').addEventListener('click', randomizeQuiz);
 document.getElementById('quiz-show').addEventListener('click', showQuizAnswer);
+
+// --- Playback engine ---
+
+let currentBar = 1;            // displayed position (driven by the draw loop)
+let currentBeat = 1;
+let bpm = 120;
+let timeSigNum = 4;
+let timeSigDen = 4;
+let totalBars = 4;
+
+// Web Audio look-ahead scheduler state
+let audioCtx = null;
+let schedulerTimer = null;     // setInterval id for the look-ahead loop
+let drawRAF = null;            // requestAnimationFrame id for the visual loop
+let nextNoteTime = 0;          // audioCtx time (sec) of the next beat to schedule
+let schedBar = 1;              // scheduling cursor — runs ahead of the display
+let schedBeat = 1;
+let notesInQueue = [];         // [{ bar, beat, time }] pending visual updates
+const SCHED_INTERVAL = 25;     // ms between look-ahead passes
+const SCHED_LOOKAHEAD = 0.1;   // sec to schedule audio ahead of time
+let metronomeVolume = 0.5;     // 0..1
+let metronomeMode = 'two-four'; // 'every' | 'first' | 'two-four'
+
+// Voice-leading transition view
+let currentNav = { endingPass: 1, isPlayingDaCapo: false, codaArmed: false }; // nav snapshot at the displayed beat
+let lastSlotKey = null;        // "bar:beat" of the last rendered slot (render only on slot change)
+let vlCurrentBoard = 'top';    // which physical board holds the current scale; flips each slot
+let lastScrolledBar = null;    // last bar the timeline auto-scrolled to
+let timelineExpanded = false;  // false = fixed-height scroll area, true = show all bars
+
+function msPerBeat() {
+  return 60000 / bpm;
+}
+
+// Advance the SCHEDULING cursor (schedBar/schedBeat) by one beat, applying
+// repeat/ending/D.C. navigation. The displayed position is updated separately
+// by the draw loop, so visuals stay in sync with the audio clock.
+// Pure navigation: given a finished bar and the nav-state snapshot, return the
+// next bar to play and the updated nav state (repeats, endings, D.C., Coda).
+// Used both by the live scheduler and by the voice-leading lookahead.
+function navAdvanceBar(bar, nav) {
+  let { endingPass, isPlayingDaCapo, codaArmed } = nav;
+  let next;
+
+  if (endingPass === 1 && repeatEndBar !== null && bar === repeatEndBar) {
+    next = repeatStartBar || 1;
+    endingPass = 2;
+  } else if (codaArmed && toCodaBar !== null && bar === toCodaBar) {
+    next = codaBar;
+    codaArmed = false;
+  } else {
+    next = bar + 1;
+
+    if (isPlayingDaCapo && fineBar !== null && next > fineBar) {
+      next = 1; isPlayingDaCapo = false; endingPass = 1;
+    }
+    if (!isPlayingDaCapo && dacapoBar !== null && next > dacapoBar) {
+      next = 1; isPlayingDaCapo = true; endingPass = 1;
+      if (codaBar !== null) codaArmed = true;
+    } else if (next > totalBars) {
+      next = 1; isPlayingDaCapo = false; endingPass = 1;
+    }
+  }
+
+  // Skip ending bars not active on this pass
+  let guard = 0;
+  while (guard++ <= totalBars + 1) {
+    if (endingPass === 1 && secondEndingBars.has(next)) { next++; continue; }
+    if (endingPass === 2 && firstEndingBars.has(next)) { next++; continue; }
+    break;
+  }
+  if (next > totalBars) { next = 1; endingPass = 1; isPlayingDaCapo = false; }
+
+  return { bar: next, nav: { endingPass, isPlayingDaCapo, codaArmed } };
+}
+
+function advanceScheduleCursor() {
+  schedBeat++;
+  if (schedBeat > timeSigNum) {
+    schedBeat = 1;
+    const r = navAdvanceBar(schedBar, { endingPass, isPlayingDaCapo, codaArmed });
+    schedBar = r.bar;
+    endingPass = r.nav.endingPass;
+    isPlayingDaCapo = r.nav.isPlayingDaCapo;
+    codaArmed = r.nav.codaArmed;
+  }
+}
+
+// Advance the scheduling cursor past ending bars not active on this pass
+function skipInactiveEndings() {
+  let guard = 0;
+  while (guard++ <= totalBars + 1) {
+    if (endingPass === 1 && secondEndingBars.has(schedBar)) { schedBar++; continue; }
+    if (endingPass === 2 && firstEndingBars.has(schedBar)) { schedBar++; continue; }
+    break;
+  }
+  if (schedBar > totalBars) { schedBar = 1; endingPass = 1; isPlayingDaCapo = false; }
+}
+
+// --- Metronome audio ---
+
+function ensureAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+}
+
+function shouldClick(beat) {
+  if (metronomeMode === 'first') return beat === 1;
+  if (metronomeMode === 'two-four') return beat === 2 || beat === 4;
+  return true; // 'every'
+}
+
+let noiseBuffer = null;
+function getNoiseBuffer() {
+  if (noiseBuffer) return noiseBuffer;
+  const len = Math.floor(audioCtx.sampleRate * 0.2);
+  noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const data = noiseBuffer.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  return noiseBuffer;
+}
+
+function scheduleClick(time, beat) {
+  if (metronomeVolume <= 0 || !shouldClick(beat)) return;
+  const isDown = beat === 1;
+
+  // Closed/foot hi-hat: a short burst of high-pass filtered white noise
+  const src = audioCtx.createBufferSource();
+  src.buffer = getNoiseBuffer();
+
+  const hp = audioCtx.createBiquadFilter();
+  hp.type = 'highpass';
+  hp.frequency.value = isDown ? 3000 : 4500; // lower = less piercing
+
+  const lp = audioCtx.createBiquadFilter();
+  lp.type = 'lowpass';
+  lp.frequency.value = isDown ? 8000 : 9000; // roll off the harsh top end
+
+  const gain = audioCtx.createGain();
+  const peak = metronomeVolume * (isDown ? 0.9 : 0.55); // accent the downbeat
+  const attack = 0.008;                                 // soft ramp removes the click "burst"
+  const decay = isDown ? 0.05 : 0.035;
+  gain.gain.setValueAtTime(0, time);
+  gain.gain.linearRampToValueAtTime(peak, time + attack);
+  gain.gain.exponentialRampToValueAtTime(0.0001, time + attack + decay);
+
+  src.connect(hp).connect(lp).connect(gain).connect(audioCtx.destination);
+  src.start(time);
+  src.stop(time + attack + decay + 0.02);
+}
+
+// Look-ahead loop: schedule any beats falling within the next SCHED_LOOKAHEAD
+function scheduler() {
+  while (nextNoteTime < audioCtx.currentTime + SCHED_LOOKAHEAD) {
+    notesInQueue.push({
+      bar: schedBar, beat: schedBeat, time: nextNoteTime,
+      nav: { endingPass, isPlayingDaCapo, codaArmed },
+    });
+    scheduleClick(nextNoteTime, schedBeat);
+    nextNoteTime += msPerBeat() / 1000;
+    advanceScheduleCursor();
+  }
+}
+
+// Visual loop: promote queued beats to the display as their audio time arrives
+function draw() {
+  if (audioCtx) {
+    const now = audioCtx.currentTime;
+    while (notesInQueue.length && notesInQueue[0].time <= now) {
+      const note = notesInQueue.shift();
+      currentBar = note.bar;
+      currentBeat = note.beat;
+      if (note.nav) currentNav = note.nav;
+      onSlotChange();
+      updatePlayhead();
+    }
+  }
+  if (playbackState === 'playing') drawRAF = requestAnimationFrame(draw);
+}
+
+function getCurrentDropdownState() {
+  return {
+    beat: 1,
+    chordName: '',
+    root: parseInt(document.getElementById('root').value),
+    noteCount: document.getElementById('note-count').value,
+    collectionKey: document.getElementById('collection').value,
+    degreeIndex: parseInt(document.getElementById('mode').value) || 0,
+  };
+}
+
+function abbreviateModeName(label) {
+  // Remove parenthetical qualifiers e.g. "(Major)", "(Natural Minor)"
+  let s = label.replace(/\s*\([^)]*\)/g, '').trim();
+  // Take only the part before " / " e.g. "Phrygian ♮6 / Dorian ♭2" → "Phrygian ♮6"
+  s = s.split(/\s*\/\s*/)[0].trim();
+  return s.split(/\s+/).map(tok => {
+    if (!tok) return '';
+    // Symbol tokens (♭2, ♯5, ♮6, ♭♭7) or very short tokens → keep as-is
+    if (/^[♭♯♮°]/.test(tok) || tok.length <= 2) return tok;
+    // Hyphenated tokens: interval labels like "1-3-♯5" → keep; word compounds like "Half-Whole" → "H-W"
+    if (tok.includes('-')) {
+      return /^[\d♭♯♮]/.test(tok) ? tok : tok.split('-').map(p => p[0]?.toUpperCase() || '').join('-');
+    }
+    return tok.slice(0, 3) + '.';
+  }).filter(Boolean).join(' ')
+    .replace(/\.(?=\s+[♭♯♮°\d])/g, '') // no dot before symbol/number tokens
+    .replace(/\.$/, '');                  // no trailing dot
+}
+
+function getScaleName(slot) {
+  const names = slot.useFlat ? NOTE_NAMES_FLAT : getNoteNames();
+  const coll = COLLECTIONS.find(c => c.key === slot.collectionKey);
+  if (!coll) return '';
+  const modeName = coll.modes[slot.degreeIndex]?.label || coll.label;
+  return `${names[slot.root]} ${abbreviateModeName(modeName)}`;
+}
+
+function saveFocusedBar() {
+  if (focusedBar === null || isPlaybackChange) return;
+  const bar = chordProgression[focusedBar - 1];
+  if (!bar) return;
+  const slot = bar.slots[focusedSlot];
+  if (!slot) return;
+  slot.root = parseInt(document.getElementById('root').value);
+  slot.noteCount = document.getElementById('note-count').value;
+  slot.collectionKey = document.getElementById('collection').value;
+  slot.degreeIndex = parseInt(document.getElementById('mode').value) || 0;
+  slot.useFlat = undefined;
+  const cell = document.querySelector(`.bar-cell[data-bar="${focusedBar}"]`);
+  if (cell) {
+    const slotEls = cell.querySelectorAll(':scope > .bar-slots-row > .bar-slot');
+    const lbl = slotEls[focusedSlot]?.querySelector('.bar-scale-label');
+    if (lbl) lbl.textContent = getScaleName(slot);
+  }
+}
+
+function focusBarSlot(barIndex, slotIndex) {
+  if (playbackState === 'playing') return;
+  focusedBar = barIndex;
+  focusedSlot = slotIndex;
+  document.querySelectorAll('.bar-cell').forEach(cell => {
+    cell.classList.toggle('bar-focused', parseInt(cell.dataset.bar) === barIndex);
+  });
+  document.querySelectorAll('.bar-slot').forEach(el => el.classList.remove('slot-focused'));
+  const focusedCell = document.querySelector(`.bar-cell[data-bar="${barIndex}"]`);
+  if (focusedCell) {
+    const slotEls = focusedCell.querySelectorAll(':scope > .bar-slots-row > .bar-slot');
+    if (slotEls[slotIndex]) slotEls[slotIndex].classList.add('slot-focused');
+  }
+  const bar = chordProgression[barIndex - 1];
+  const slot = bar?.slots[slotIndex];
+  if (!slot) return;
+  isPlaybackChange = true;
+  document.getElementById('root').value = slot.root;
+  document.getElementById('note-count').value = slot.noteCount;
+  populateCollectionSelect();
+  document.getElementById('collection').value = slot.collectionKey;
+  populateModeSelect();
+  document.getElementById('mode').value = slot.degreeIndex;
+  isPlaybackChange = false;
+  render();
+}
+
+function getActiveSlot() {
+  const bar = chordProgression[currentBar - 1];
+  if (!bar || bar.slots.length === 0) return null;
+  let active = bar.slots[0];
+  for (const slot of bar.slots) {
+    if (slot.beat <= currentBeat) active = slot;
+    else break;
+  }
+  return active;
+}
+
+function onSlotChange() {
+  const slot = getActiveSlot();
+  if (!slot) return;
+  // The scale only changes at slot boundaries — re-render once per slot, not per beat.
+  const key = `${currentBar}:${slot.beat}`;
+  if (key === lastSlotKey) return;
+  lastSlotKey = key;
+  // Alternate which board holds the current scale so the eye stays put
+  vlCurrentBoard = vlCurrentBoard === 'top' ? 'bottom' : 'top';
+
+  isPlaybackChange = true;
+  document.getElementById('root').value = slot.root;
+  document.getElementById('note-count').value = slot.noteCount;
+  populateCollectionSelect();
+  document.getElementById('collection').value = slot.collectionKey;
+  populateModeSelect();
+  document.getElementById('mode').value = slot.degreeIndex;
+  isPlaybackChange = false;
+  render();
+}
+
+// Pitch-class set (absolute 0-11) of a chord slot's scale
+function slotPitchSet(slot) {
+  const coll = COLLECTIONS.find(c => c.key === slot.collectionKey);
+  if (!coll) return new Set();
+  const intervals = getModeIntervals(coll.intervals, slot.degreeIndex);
+  return new Set(intervals.map(iv => (slot.root + iv) % 12));
+}
+
+// The slot that plays immediately after the current one (next slot in the bar,
+// otherwise the first slot of the next bar following navigation).
+function getNextSlot() {
+  const bar = chordProgression[currentBar - 1];
+  if (!bar) return null;
+  const active = getActiveSlot();
+  const idx = bar.slots.indexOf(active);
+  if (idx >= 0 && idx + 1 < bar.slots.length) return bar.slots[idx + 1];
+  const r = navAdvanceBar(currentBar, currentNav);
+  const nextBar = chordProgression[r.bar - 1];
+  return nextBar && nextBar.slots.length ? nextBar.slots[0] : null;
+}
+
+// Duration (ms) of the current slot — the voice-leading animation window
+function currentSlotDurationMs() {
+  const bar = chordProgression[currentBar - 1];
+  const active = getActiveSlot();
+  if (!bar || !active) return msPerBeat() * timeSigNum;
+  const idx = bar.slots.indexOf(active);
+  const endBeat = (idx + 1 < bar.slots.length) ? bar.slots[idx + 1].beat : timeSigNum + 1;
+  return (endBeat - active.beat) * msPerBeat();
+}
+
+function startPlayback() {
+  ensureAudio();
+
+  if (playbackState === 'stopped') {
+    currentBar = 1;
+    currentBeat = 1;
+    endingPass = 1;
+    isPlayingDaCapo = false;
+    codaArmed = false;
+    schedBar = 1;
+    schedBeat = 1;
+    skipInactiveEndings();
+    currentBar = schedBar;
+    currentNav = { endingPass, isPlayingDaCapo, codaArmed };
+    lastSlotKey = null;
+    lastScrolledBar = null;
+    vlCurrentBoard = 'bottom'; // first slot flips this to 'top'
+    if (timelineExpanded) { timelineExpanded = false; applyTimelineExpanded(); } // collapse so auto-scroll follows
+  } else if (playbackState === 'paused') {
+    // resume from the displayed position
+    schedBar = currentBar;
+    schedBeat = currentBeat;
+  }
+
+  focusedBar = null;
+  focusedSlot = 0;
+  document.querySelectorAll('.bar-cell').forEach(cell => cell.classList.remove('bar-focused'));
+  document.querySelectorAll('.bar-slot').forEach(el => el.classList.remove('slot-focused'));
+
+  playbackState = 'playing';
+  notesInQueue = [];
+  nextNoteTime = audioCtx.currentTime + 0.05;
+  updatePlayhead();
+  updateTransportUI();
+
+  schedulerTimer = setInterval(scheduler, SCHED_INTERVAL);
+  drawRAF = requestAnimationFrame(draw);
+}
+
+function stopScheduler() {
+  clearInterval(schedulerTimer);
+  schedulerTimer = null;
+  if (drawRAF) cancelAnimationFrame(drawRAF);
+  drawRAF = null;
+  notesInQueue = [];
+}
+
+function pausePlayback() {
+  stopScheduler();
+  playbackState = 'paused';
+  if (audioCtx) audioCtx.suspend();
+  updateTransportUI();
+}
+
+function stopPlayback() {
+  stopScheduler();
+  playbackState = 'stopped';
+  currentBar = 1;
+  currentBeat = 1;
+  isPlayingDaCapo = false;
+  codaArmed = false;
+  endingPass = 1;
+  lastSlotKey = null;
+  lastScrolledBar = null;
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  if (voiceLeadingEnabled) render(); // clear any in-flight transition
+  updatePlayhead();
+  updateTransportUI();
+}
+
+function updatePlayhead() {
+  const isRunning = playbackState !== 'stopped';
+  document.querySelectorAll('.bar-cell').forEach(cell => {
+    const isActive = isRunning && parseInt(cell.dataset.bar) === currentBar;
+    cell.classList.toggle('bar-active', isActive);
+    cell.querySelectorAll(':scope > .beat-row > .beat-dot').forEach((dot, j) => {
+      dot.classList.toggle('beat-active', isActive && j + 1 === currentBeat);
+    });
+  });
+
+  // Auto-scroll the timeline to keep the playing bar centered
+  if (isRunning && currentBar !== lastScrolledBar) {
+    lastScrolledBar = currentBar;
+    scrollActiveBarIntoView();
+  }
+}
+
+function applyTimelineExpanded() {
+  const timeline = document.getElementById('progression-timeline');
+  const btn = document.getElementById('timeline-toggle');
+  timeline.classList.toggle('expanded', timelineExpanded);
+  btn.textContent = timelineExpanded ? '−' : '+';
+  btn.title = timelineExpanded ? 'Collapse bars' : 'Expand to see all bars';
+}
+
+// Scroll only the timeline container (not the page) so the active bar is centered
+function scrollActiveBarIntoView() {
+  const container = document.getElementById('progression-timeline');
+  const cell = container.querySelector(`.bar-cell[data-bar="${currentBar}"]`);
+  if (!cell || container.scrollHeight <= container.clientHeight) return;
+  const target = cell.offsetTop - (container.clientHeight - cell.offsetHeight) / 2;
+  container.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+}
+
+function updateTransportUI() {
+  const isPlaying = playbackState === 'playing';
+  const isStopped = playbackState === 'stopped';
+  document.getElementById('transport-play').disabled = isPlaying;
+  document.getElementById('transport-play').textContent = playbackState === 'paused' ? 'Resume' : 'Play';
+  document.getElementById('transport-pause').disabled = !isPlaying;
+  document.getElementById('transport-stop').disabled = isStopped;
+}
+
+function buildBarCell(b) {
+  const bar = chordProgression[b - 1];
+  const cell = document.createElement('div');
+  cell.className = 'bar-cell';
+  if (b === focusedBar) cell.classList.add('bar-focused');
+  cell.dataset.bar = b;
+
+  // Horizontal slots row
+  const slotsRow = document.createElement('div');
+  slotsRow.className = 'bar-slots-row';
+
+  bar.slots.forEach((slot, si) => {
+    if (si > 0) {
+      const divider = document.createElement('div');
+      divider.className = 'slot-divider';
+      slotsRow.appendChild(divider);
+    }
+
+    const slotEl = document.createElement('div');
+    slotEl.className = 'bar-slot';
+    if (b === focusedBar && si === focusedSlot) slotEl.classList.add('slot-focused');
+
+    const chordInput = document.createElement('input');
+    chordInput.type = 'text';
+    chordInput.className = 'bar-chord-input';
+    chordInput.placeholder = 'Chord';
+    chordInput.value = slot.chordName || '';
+    chordInput.addEventListener('input', () => { slot.chordName = chordInput.value; });
+    chordInput.addEventListener('focus', () => focusBarSlot(b, si));
+    chordInput.addEventListener('blur', () => {
+      autoMapChord(slot);
+      const lbl = slotEl.querySelector('.bar-scale-label');
+      if (lbl) lbl.textContent = getScaleName(slot);
+      if (focusedBar === b && focusedSlot === si) {
+        isPlaybackChange = true;
+        document.getElementById('root').value = slot.root;
+        document.getElementById('note-count').value = slot.noteCount;
+        populateCollectionSelect();
+        document.getElementById('collection').value = slot.collectionKey;
+        populateModeSelect();
+        document.getElementById('mode').value = slot.degreeIndex;
+        isPlaybackChange = false;
+        render();
+      }
+    });
+
+    const scaleLabel = document.createElement('div');
+    scaleLabel.className = 'bar-scale-label';
+    scaleLabel.textContent = getScaleName(slot);
+
+    slotEl.appendChild(chordInput);
+    slotEl.appendChild(scaleLabel);
+    slotsRow.appendChild(slotEl);
+  });
+
+  cell.appendChild(slotsRow);
+
+  // Beat dots — clickable to add chord changes
+  const beatRow = document.createElement('div');
+  beatRow.className = 'beat-row';
+  for (let beat = 1; beat <= timeSigNum; beat++) {
+    const dot = document.createElement('div');
+    const existingIndex = bar.slots.findIndex(s => s.beat === beat);
+    const hasSlot = existingIndex >= 0;
+    dot.className = 'beat-dot' + (hasSlot ? ' beat-has-chord' : '');
+    dot.addEventListener('click', () => {
+      if (hasSlot) {
+        focusBarSlot(b, existingIndex);
+      } else if (beat > 1) {
+        const newSlot = { ...getCurrentDropdownState(), beat, chordName: '' };
+        const insertAt = bar.slots.findIndex(s => s.beat > beat);
+        if (insertAt === -1) bar.slots.push(newSlot);
+        else bar.slots.splice(insertAt, 0, newSlot);
+        buildTimeline();
+        focusBarSlot(b, bar.slots.findIndex(s => s.beat === beat));
+      }
+    });
+    if (beat > 1 && hasSlot) {
+      dot.addEventListener('dblclick', () => {
+        bar.slots.splice(existingIndex, 1);
+        if (focusedBar === b) {
+          focusedSlot = Math.min(focusedSlot, bar.slots.length - 1);
+          buildTimeline();
+          focusBarSlot(b, focusedSlot);
+        } else {
+          buildTimeline();
+        }
+      });
+    }
+    beatRow.appendChild(dot);
+  }
+  cell.appendChild(beatRow);
+
+  if (b === fineBar) {
+    const tag = document.createElement('div');
+    tag.className = 'bar-nav-tag';
+    tag.textContent = 'Fine';
+    cell.appendChild(tag);
+  }
+  if (b === toCodaBar) {
+    const tag = document.createElement('div');
+    tag.className = 'bar-nav-tag';
+    tag.textContent = '⊕ To Coda';
+    cell.appendChild(tag);
+  }
+  if (b === codaBar) {
+    const tag = document.createElement('div');
+    tag.className = 'bar-nav-tag';
+    tag.textContent = '⊕ Coda';
+    cell.appendChild(tag);
+  }
+  if (b === dacapoBar) {
+    const tag = document.createElement('div');
+    tag.className = 'bar-nav-tag bar-nav-dc';
+    tag.textContent = codaBar !== null ? 'D.C. al Coda' : 'D.C. al Fine';
+    cell.appendChild(tag);
+  }
+
+  cell.addEventListener('click', e => {
+    if (!e.target.classList.contains('bar-chord-input') && !e.target.classList.contains('beat-dot'))
+      focusBarSlot(b, 0);
+  });
+
+  return cell;
+}
+
+function buildTimeline() {
+  const defaultSlot = getCurrentDropdownState();
+  while (chordProgression.length < totalBars) {
+    chordProgression.push({ slots: [{ ...defaultSlot }] });
+  }
+  chordProgression.length = totalBars;
+  if (focusedBar !== null && focusedBar > totalBars) { focusedBar = null; focusedSlot = 0; }
+
+  const container = document.getElementById('progression-timeline');
+  container.innerHTML = '';
+
+  // Pair the i-th first-ending bar with the i-th second-ending bar so the 2nd
+  // ending stacks under the 1st rather than taking its own grid column.
+  const firstArr  = [...firstEndingBars].sort((a, z) => a - z);
+  const secondArr = [...secondEndingBars].sort((a, z) => a - z);
+  const pairMap = new Map();
+  firstArr.forEach((fb, i) => { if (secondArr[i] !== undefined) pairMap.set(fb, secondArr[i]); });
+  const firstStart  = firstArr[0];
+  const secondStart = secondArr[0];
+
+  for (let b = 1; b <= totalBars; b++) {
+    if (secondEndingBars.has(b)) continue; // rendered nested under its 1st ending
+
+    const cell = buildBarCell(b);
+
+    if (firstEndingBars.has(b)) {
+      cell.classList.add('ending-cell');
+      // Always reserve the tag line (placeholder when not the start bar) so the
+      // dividing dash lines up across every column of the ending.
+      const tag = document.createElement('div');
+      tag.className = 'ending-tag';
+      tag.textContent = b === firstStart ? '1.' : ' ';
+      cell.insertBefore(tag, cell.firstChild);
+
+      const secondBar = pairMap.get(b);
+      if (secondBar !== undefined) {
+        const secondCell = buildBarCell(secondBar);
+        secondCell.classList.add('ending-cell', 'ending-2-cell');
+        secondCell.addEventListener('click', e => e.stopPropagation());
+        const tag2 = document.createElement('div');
+        tag2.className = 'ending-tag';
+        tag2.textContent = secondBar === secondStart ? '2.' : ' ';
+        secondCell.insertBefore(tag2, secondCell.firstChild);
+        cell.appendChild(secondCell);
+      }
+    }
+
+    container.appendChild(cell);
+  }
+
+  updatePlayhead();
+}
+
+// Transport event listeners
+document.getElementById('transport-play').addEventListener('click', startPlayback);
+document.getElementById('transport-pause').addEventListener('click', pausePlayback);
+document.getElementById('transport-stop').addEventListener('click', stopPlayback);
+
+document.getElementById('timeline-toggle').addEventListener('click', () => {
+  timelineExpanded = !timelineExpanded;
+  applyTimelineExpanded();
+});
+
+// Spacebar = play / pause / resume. Only hijack it (and cancel the page scroll)
+// when the user isn't typing in a form field, so inputs keep normal behavior.
+document.addEventListener('keydown', e => {
+  if (e.code !== 'Space' && e.key !== ' ') return;
+  const el = document.activeElement;
+  const tag = el ? el.tagName : '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (el && el.isContentEditable)) return;
+  e.preventDefault(); // stop the default page scroll
+  if (playbackState === 'playing') pausePlayback();
+  else startPlayback();
+});
+
+document.getElementById('bpm').addEventListener('change', () => {
+  bpm = Math.max(20, Math.min(300, parseInt(document.getElementById('bpm').value) || 120));
+  document.getElementById('bpm').value = bpm;
+  // The look-ahead scheduler reads msPerBeat() each pass, so tempo updates live.
+});
+
+document.getElementById('metronome-mode').addEventListener('change', e => {
+  metronomeMode = e.target.value;
+});
+
+document.getElementById('metronome-volume').addEventListener('input', e => {
+  metronomeVolume = parseInt(e.target.value) / 100;
+});
+
+document.getElementById('voice-leading').addEventListener('change', e => {
+  voiceLeadingEnabled = e.target.checked;
+  render(); // apply/clear the transition view immediately
+});
+
+document.getElementById('time-sig-num').addEventListener('change', () => {
+  timeSigNum = parseInt(document.getElementById('time-sig-num').value);
+  buildTimeline();
+});
+
+document.getElementById('time-sig-den').addEventListener('change', () => {
+  timeSigDen = parseInt(document.getElementById('time-sig-den').value);
+});
+
+document.getElementById('bar-count').addEventListener('change', () => {
+  totalBars = Math.max(1, Math.min(32, parseInt(document.getElementById('bar-count').value) || 4));
+  document.getElementById('bar-count').value = totalBars;
+  if (currentBar > totalBars) {
+    currentBar = 1;
+    currentBeat = 1;
+  }
+  buildTimeline();
+});
+
+(function initTransportDropdowns() {
+  const numSel = document.getElementById('time-sig-num');
+  [2, 3, 4, 5, 6, 7, 9, 12].forEach(n => {
+    const opt = document.createElement('option');
+    opt.value = n;
+    opt.textContent = n;
+    numSel.appendChild(opt);
+  });
+  numSel.value = 4;
+
+  const denSel = document.getElementById('time-sig-den');
+  [4, 8].forEach(n => {
+    const opt = document.createElement('option');
+    opt.value = n;
+    opt.textContent = n;
+    denSel.appendChild(opt);
+  });
+  denSel.value = 4;
+})();
+
+function parseChordRoot(text) {
+  if (!text) return null;
+  const noteMap = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+  const letter = text[0].toUpperCase();
+  if (!(letter in noteMap)) return null;
+  let pc = noteMap[letter];
+  const mod = text[1];
+  if (mod === '#' || mod === '♯') pc = (pc + 1) % 12;
+  else if (mod === 'b' || mod === '♭') pc = (pc - 1 + 12) % 12;
+  return pc;
+}
+
+function mapChordQuality(text) {
+  if (!text) return null;
+  let i = 1;
+  if (i < text.length && (text[i] === '#' || text[i] === '♯' || text[i] === 'b' || text[i] === '♭')) i++;
+  const q = text.slice(i).trim();
+
+  const rules = [
+    [/13b9/,                                'octa_dim',       0], // Half-Whole Diminished
+    [/(#11|#4).*b9|b9.*(#11|#4)/,          'octa_dim',       0], // dom b9 #11 → Half-Whole Diminished
+    [/7b9b13/,                              'hepta_harm_min', 4], // Phrygian Dominant
+    [/7b9/,                                 'hepta_harm_min', 4], // Phrygian Dominant
+    [/7#9|7[+#]5|7b13|7alt(ered)?/i,       'hepta_mel_min',  6], // Altered
+    [/^alt(ered)?$/i,                       'hepta_mel_min',  6], // Altered (standalone)
+    [/[Mm]aj[0-9]*(#11|#4)|[△Δ](#11|#4)/, 'hepta_major',    3], // Lydian
+    [/(7|9|13)(#11|#4)|#11|#4/,            'hepta_mel_min',  3], // Lydian Dominant
+    [/[Mm]aj7?[+#]5|[△Δ][+#]5/,           'hepta_mel_min',  2], // Lydian Augmented
+    [/^aug|^\+/,                            'hepta_mel_min',  2], // Aug → Lydian Augmented
+    [/m[Mm]aj7?|m\(maj7?\)|-[△Δ]7?/,      'hepta_mel_min',  0], // Melodic Minor
+    [/m(in)?7?b5|[øΦ]7?/,                  'hepta_harm_min', 1], // Locrian ♮6
+    [/mb(6|13)|m\(b(6|13)\)/,              'hepta_major',    5], // Aeolian
+    [/^dim7?|°7?|^o7?$/,                    'hepta_harm_min', 6], // Ultralocrian
+    [/sus/i,                                'hepta_major',    4], // Mixolydian
+    [/^-|^[mM]in|^m(?!aj)/,                'hepta_major',    1], // Dorian
+    [/^[79]|^13/,                           'hepta_major',    4], // Mixolydian
+    [/^[Mm]aj|^M(?!in)|^[△Δ]|^6$/,        'hepta_major',    0], // Ionian
+  ];
+
+  for (const [re, collectionKey, degreeIndex] of rules) {
+    if (re.test(q)) return { collectionKey, degreeIndex };
+  }
+  return null;
+}
+
+function autoMapChord(slot) {
+  if (!slot.chordName) return;
+  const chordRoot = parseChordRoot(slot.chordName);
+  if (chordRoot === null) return;
+
+  // Always sync root and accidental preference from what the user typed
+  slot.root = chordRoot;
+  slot.useFlat = slot.chordName.length > 1 && (slot.chordName[1] === 'b' || slot.chordName[1] === '♭');
+
+  // Update scale only if quality matches
+  const result = mapChordQuality(slot.chordName);
+  if (!result) return;
+  const coll = COLLECTIONS.find(c => c.key === result.collectionKey);
+  if (!coll) return;
+  slot.noteCount = coll.noteCount;
+  slot.collectionKey = result.collectionKey;
+  slot.degreeIndex = result.degreeIndex;
+}
+
+// --- MusicXML importer ---
+
+function parseMusicXML(xmlText) {
+  const doc = new DOMParser().parseFromString(xmlText, 'text/xml');
+  if (doc.querySelector('parsererror')) return null;
+
+  const title = doc.querySelector('work-title')?.textContent || 'Untitled';
+  const composer = doc.querySelector('creator[type="composer"]')?.textContent || '';
+
+  let bpm = 120;
+  const tempoEl = doc.querySelector('sound[tempo]');
+  if (tempoEl) bpm = parseInt(tempoEl.getAttribute('tempo')) || 120;
+
+  let divisions = 768;
+  const bars = [];
+  let parsedFineBar = null;
+  let parsedDacapoBar = null;
+  let parsedToCoda = null;
+  let parsedCoda = null;
+  let codaCount = 0;
+  let parsedRepeatStart = null;
+  let parsedRepeatEnd = null;
+  let ending1Start = null; // first bar of the 1st ending bracket
+  let ending2Start = null; // first bar of the 2nd ending bracket
+
+  doc.querySelectorAll('measure').forEach(measure => {
+    const divsEl = measure.querySelector('divisions');
+    if (divsEl) divisions = parseInt(divsEl.textContent) || divisions;
+
+    const barNum = bars.length + 1; // this measure's bar number (if it has chords)
+
+    // Repeat barlines
+    if (measure.querySelector('repeat[direction="forward"]'))  parsedRepeatStart = barNum;
+    if (measure.querySelector('repeat[direction="backward"]')) parsedRepeatEnd   = barNum;
+
+    // Ending bracket starts. iReal Pro only brackets the first bar of each ending,
+    // so we record the start bar and infer the true span after the loop.
+    const endStart = measure.querySelector('ending[type="start"]');
+    if (endStart) {
+      const num = parseInt(endStart.getAttribute('number'));
+      if (num === 1 && ending1Start === null) ending1Start = barNum;
+      if (num === 2 && ending2Start === null) ending2Start = barNum;
+    }
+
+    const slots = [];
+    let offset = 0;
+
+    for (const child of measure.children) {
+      if (child.tagName === 'harmony') {
+        const chord = parseMusicXMLHarmony(child);
+        if (chord) {
+          const beat = Math.floor(offset / divisions) + 1;
+          slots.push({ beat, chordName: chord });
+        }
+      } else if (child.tagName === 'note') {
+        if (!child.querySelector('chord')) {
+          offset += parseInt(child.querySelector('duration')?.textContent) || 0;
+        }
+      } else if (child.tagName === 'direction') {
+        if (child.querySelector('sound[fine]'))   parsedFineBar   = barNum;
+        if (child.querySelector('sound[dacapo]')) parsedDacapoBar = barNum;
+        // Two coda signs: first = "To Coda" jump point, second = "Coda" target
+        if (child.querySelector('coda, sound[coda]')) {
+          codaCount++;
+          if (codaCount === 1) parsedToCoda = barNum;
+          else if (codaCount === 2) parsedCoda = barNum;
+        }
+      }
+    }
+
+    if (slots.length > 0) bars.push(slots);
+  });
+
+  // Infer ending spans: the 1st ending runs from its start through the
+  // backward-repeat barline; the 2nd ending mirrors that same length.
+  const firstEnd = [];
+  const secondEnd = [];
+  if (ending1Start !== null) {
+    const end1Last = (parsedRepeatEnd !== null && parsedRepeatEnd >= ending1Start)
+      ? parsedRepeatEnd : ending1Start;
+    for (let x = ending1Start; x <= end1Last; x++) firstEnd.push(x);
+
+    if (ending2Start !== null) {
+      const len1 = end1Last - ending1Start + 1;
+      const end2Last = Math.min(ending2Start + len1 - 1, bars.length);
+      for (let x = ending2Start; x <= end2Last; x++) secondEnd.push(x);
+    }
+  }
+
+  return {
+    title, composer, bpm, bars,
+    fineBar: parsedFineBar, dacapoBar: parsedDacapoBar,
+    toCodaBar: parsedToCoda, codaBar: parsedCoda,
+    repeatStart: parsedRepeatStart, repeatEnd: parsedRepeatEnd,
+    firstEnding: firstEnd, secondEnding: secondEnd,
+  };
+}
+
+function parseMusicXMLHarmony(el) {
+  const step = el.querySelector('root-step')?.textContent;
+  if (!step) return null;
+
+  const alter = el.querySelector('root-alter')?.textContent;
+  const acc = alter === '-1' ? 'b' : alter === '1' ? '#' : '';
+
+  const kindText = el.querySelector('kind')?.getAttribute('text') || '';
+
+  // "alt" already implies the altered tensions; don't spell them out (e.g. 7altb5#9)
+  const skipDegrees = /alt/i.test(kindText);
+
+  let alts = '';
+  if (!skipDegrees) el.querySelectorAll('degree').forEach(deg => {
+    const val   = deg.querySelector('degree-value')?.textContent;
+    const alter = parseFloat(deg.querySelector('degree-alter')?.textContent || '0');
+    const type  = deg.querySelector('degree-type')?.textContent;
+    if (val && (type === 'alter' || type === 'add')) {
+      // A raised 7th is a major 7th — render "Maj7" (e.g. m + Maj7 = mMaj7) so it
+      // reads correctly instead of the literal "#7".
+      if (val === '7' && alter > 0) alts += 'Maj7';
+      else alts += (alter < 0 ? 'b' : alter > 0 ? '#' : '') + val;
+    }
+  });
+
+  return step + acc + kindText + alts;
+}
+
+function importMusicXML(data) {
+  stopPlayback();
+
+  if (data.bpm > 0) {
+    bpm = data.bpm;
+    document.getElementById('bpm').value = bpm;
+  }
+
+  fineBar    = data.fineBar    || null;
+  dacapoBar  = data.dacapoBar  || null;
+  toCodaBar  = data.toCodaBar  || null;
+  codaBar    = data.codaBar    || null;
+  repeatStartBar = data.repeatStart || null;
+  repeatEndBar   = data.repeatEnd   || null;
+  firstEndingBars  = new Set(data.firstEnding  || []);
+  secondEndingBars = new Set(data.secondEnding || []);
+  isPlayingDaCapo = false;
+  codaArmed = false;
+  endingPass = 1;
+
+  totalBars = data.bars.length;
+  document.getElementById('bar-count').value = totalBars;
+
+  const defaultSlot = getCurrentDropdownState();
+  chordProgression = data.bars.map(barSlots => ({
+    slots: barSlots.map(s => {
+      const slot = { ...defaultSlot, beat: s.beat, chordName: s.chordName };
+      autoMapChord(slot);
+      return slot;
+    })
+  }));
+
+  focusedBar = null;
+  focusedSlot = 0;
+  buildTimeline();
+  render();
+}
+
+document.getElementById('import-btn').addEventListener('click', () => {
+  document.getElementById('import-file').click();
+});
+
+document.getElementById('import-file').addEventListener('change', e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = evt => {
+    const data = parseMusicXML(evt.target.result);
+    if (data) {
+      importMusicXML(data);
+    } else {
+      alert('Could not read MusicXML file. Make sure it is an uncompressed .xml or .musicxml file.');
+    }
+  };
+  reader.readAsText(file);
+  e.target.value = '';
+});
+
+buildTimeline();
+updateTransportUI();
 
 render();

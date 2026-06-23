@@ -18,7 +18,7 @@
         Preset
         <select id="preset"></select>
       </label>
-      <button id="accidental-toggle" aria-label="Toggle sharp/flat notation">♯</button>
+      <button id="accidental-toggle" aria-label="Toggle sharp/flat notation">♭</button>
       <label>
         Root Note
         <select id="root"></select>
@@ -73,8 +73,62 @@
     </div>
   </div>
 
+  <div class="board-label" id="board-label-current">Now</div>
   <div class="fretboard-wrapper">
     <div class="fretboard" id="fretboard"></div>
+  </div>
+
+  <div class="board-label" id="board-label-next">Next</div>
+  <div class="fretboard-wrapper" id="fretboard-next-wrapper">
+    <div class="fretboard" id="fretboard-next"></div>
+  </div>
+
+  <div class="transport-section">
+    <div class="transport-row">
+      <label class="transport-label">
+        BPM
+        <input type="number" id="bpm" value="120" min="20" max="300">
+      </label>
+      <label class="transport-label">
+        Time Sig
+        <div class="time-sig-wrap">
+          <select id="time-sig-num"></select>
+          <span class="time-sig-slash">/</span>
+          <select id="time-sig-den"></select>
+        </div>
+      </label>
+      <label class="transport-label">
+        Bars
+        <input type="number" id="bar-count" value="4" min="1" max="32">
+      </label>
+      <label class="transport-label">
+        Metronome
+        <select id="metronome-mode">
+          <option value="every">All Beats</option>
+          <option value="first">Beat 1</option>
+          <option value="two-four" selected>2 &amp; 4</option>
+        </select>
+      </label>
+      <label class="transport-label">
+        Volume
+        <input type="range" id="metronome-volume" min="0" max="100" value="50">
+      </label>
+      <label class="transport-label transport-check">
+        <span>Voice Leading</span>
+        <input type="checkbox" id="voice-leading">
+      </label>
+      <div class="import-wrap">
+        <button id="import-btn">Import MusicXML</button>
+        <input type="file" id="import-file" accept=".xml,.musicxml,.mxl" style="display:none">
+      </div>
+      <div class="transport-buttons">
+        <button id="transport-play">Play</button>
+        <button id="transport-pause" disabled>Pause</button>
+        <button id="transport-stop" disabled>Stop</button>
+        <button id="timeline-toggle" class="timeline-toggle" title="Expand to see all bars">+</button>
+      </div>
+    </div>
+    <div class="progression-timeline" id="progression-timeline"></div>
   </div>
 
   <footer class="creator">

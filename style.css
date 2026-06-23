@@ -33,6 +33,8 @@ input {
   --toggle-bg: #16213e;
   --toggle-color: #e0e0e0;
   --toggle-border: #444;
+  --vl-arrive: #5f9e7a; /* voice-leading: notes coming in */
+  --vl-depart: #b65b4a; /* voice-leading: notes leaving */
 }
 
 body.light {
@@ -57,6 +59,8 @@ body.light {
   --toggle-bg: #fff;
   --toggle-color: #222;
   --toggle-border: #ccc;
+  --vl-arrive: #4f9d72;
+  --vl-depart: #c0604a;
 }
 
 /* --- Layout --- */
@@ -128,7 +132,7 @@ h1 {
   flex-direction: column;
   align-items: center;
   gap: 1rem;
-  margin-bottom: 2rem;
+  margin-bottom: 1.25rem;
 }
 
 .controls-row {
@@ -447,7 +451,7 @@ h1 {
 /* --- Fretboard --- */
 .fretboard-wrapper {
   overflow-x: auto;
-  padding-bottom: 1rem;
+  padding: 8px 10px 1rem;
   display: flex;
   justify-content: center;
 }
@@ -456,6 +460,7 @@ h1 {
   display: grid;
   min-width: max-content;
   margin: 0 auto;
+  padding: 5px 6px;
 }
 
 .fret-number {
@@ -529,6 +534,59 @@ h1 {
   opacity: 0.6;
 }
 
+/* --- Voice-leading view: two stacked boards --- */
+.board-label {
+  display: none;
+  text-align: center;
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--text-muted);
+  margin: 0.25rem 0;
+}
+
+#fretboard-next-wrapper {
+  display: none;
+}
+
+body.vl-two-boards .board-label,
+body.vl-two-boards #fretboard-next-wrapper {
+  display: flex;
+}
+
+body.vl-two-boards .board-label {
+  display: block;
+}
+
+.board-label.vl-now-label {
+  color: var(--root-bg);
+  font-weight: 700;
+}
+
+.fretboard-wrapper.vl-current .fretboard {
+  border-radius: 6px;
+  box-shadow: 0 0 0 2px var(--root-bg), 0 0 7px 1px var(--root-shadow);
+}
+
+/* Voice-leading note coloring (no root accent) */
+.note.vl-common {
+  background: var(--scale-bg);
+  color: var(--scale-color);
+  box-shadow: 0 0 6px var(--scale-shadow);
+}
+
+.note.vl-leave {
+  background: var(--vl-depart);
+  color: #fff;
+  box-shadow: 0 0 6px var(--vl-depart);
+}
+
+.note.vl-come {
+  background: var(--vl-arrive);
+  color: #fff;
+  box-shadow: 0 0 6px var(--vl-arrive);
+}
+
 /* Blur non-position area when a position is active */
 .fret-cell.out-of-position-cell {
   filter: blur(0.7px);
@@ -559,6 +617,316 @@ h1 {
   height: 6px;
   border-radius: 50%;
   background: var(--dot-color);
+}
+
+/* --- Transport / Playback --- */
+.transport-section {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.8rem;
+  margin-top: 1.25rem;
+  margin-bottom: 0.5rem;
+}
+
+.transport-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 1.5rem;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.transport-label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+
+.transport-label input[type="number"] {
+  width: 4.5rem;
+  padding: 0.4rem 0.6rem;
+  border-radius: 4px;
+  border: 1px solid var(--control-border);
+  background: var(--control-bg);
+  color: var(--text);
+  font-size: 0.9rem;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.transport-label input[type="range"] {
+  width: 6rem;
+  accent-color: var(--text-muted);
+  cursor: pointer;
+  align-self: center;
+}
+
+.transport-label select {
+  padding: 0.4rem 0.6rem;
+  border-radius: 4px;
+  border: 1px solid var(--control-border);
+  background: var(--control-bg);
+  color: var(--text);
+  font-size: 0.9rem;
+  cursor: pointer;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.transport-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.4rem;
+  align-self: flex-end;
+  padding-bottom: 0.35rem;
+}
+
+.transport-check input {
+  cursor: pointer;
+  accent-color: var(--vl-arrive);
+}
+
+.time-sig-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.time-sig-wrap select {
+  width: 3rem;
+  padding: 0.4rem 0.3rem;
+  border-radius: 4px;
+  border: 1px solid var(--control-border);
+  background: var(--control-bg);
+  color: var(--text);
+  font-size: 0.9rem;
+  cursor: pointer;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.time-sig-slash {
+  font-size: 1rem;
+  color: var(--text-muted);
+}
+
+.import-wrap {
+  display: flex;
+  align-items: center;
+}
+
+/* Unified transport-row buttons (Import, Play/Pause/Stop, +/−) */
+.transport-row button {
+  height: 2.1rem;
+  padding: 0 0.85rem;
+  border-radius: 4px;
+  border: 1px solid var(--control-border);
+  background: var(--control-bg);
+  color: var(--text);
+  font-size: 0.85rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.transport-row button:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+.transport-buttons {
+  display: flex;
+  gap: 0.5rem;
+  align-items: flex-end;
+}
+
+/* Bar timeline */
+.progression-timeline {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.35rem;
+  width: 100%;
+  max-width: 1196px; /* matches fretboard: (TOTAL_FRETS + 1) × 52px */
+  position: relative;
+  max-height: 15rem; /* ~4 rows; taller progressions scroll */
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.progression-timeline.expanded {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.timeline-toggle {
+  width: 2.1rem;
+  padding: 0;
+  font-size: 1.2rem;
+}
+
+.bar-cell {
+  position: relative;
+  padding: 0.25rem 0.25rem;
+  border-radius: 4px;
+  border: 1px solid var(--control-border);
+  background: var(--control-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  transition: border-color 0.1s, box-shadow 0.1s;
+}
+
+.bar-slots-row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.bar-slot {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 58px;
+  flex: 1;
+}
+
+.slot-divider {
+  width: 1px;
+  background: var(--control-border);
+  align-self: stretch;
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+
+/* 1st / 2nd endings */
+.ending-cell {
+  border-color: var(--scale-bg);
+}
+
+.ending-tag {
+  font-size: 0.6rem;
+  font-weight: 700;
+  color: var(--scale-bg);
+  letter-spacing: 0.04em;
+  line-height: 1;
+  min-height: 0.6rem; /* reserve the line even for placeholders, so dashes align */
+}
+
+.ending-2-cell {
+  margin-top: 0.4rem;
+  padding-top: 0.4rem;
+  border: none;
+  border-top: 1px dashed var(--scale-bg);
+  border-radius: 0;
+}
+
+.bar-nav-tag {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  font-size: 0.52rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--root-bg);
+  font-style: italic;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.bar-nav-dc {
+  color: var(--text-muted);
+}
+
+.bar-slot.slot-focused .bar-chord-input {
+  border-color: var(--scale-bg);
+  background: var(--control-bg);
+}
+
+.bar-cell.bar-active {
+  border-color: var(--root-bg);
+  box-shadow: inset 0 0 0 1px var(--root-bg);
+}
+
+.bar-cell.bar-focused {
+  border-color: var(--scale-bg);
+  box-shadow: inset 0 0 0 1px var(--scale-bg);
+}
+
+.bar-cell.bar-active.bar-focused {
+  border-color: var(--root-bg);
+  box-shadow: inset 0 0 0 1px var(--root-bg);
+}
+
+.bar-chord-input {
+  width: 100%;
+  padding: 0.1rem 0.25rem;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.8rem;
+  font-weight: 600;
+  text-align: center;
+  outline: none;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.bar-chord-input::placeholder {
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+.bar-chord-input:hover {
+  border-color: var(--control-border);
+}
+
+.bar-chord-input:focus {
+  border-color: var(--scale-bg);
+  background: var(--control-bg);
+}
+
+.bar-scale-label {
+  font-size: 0.6rem;
+  color: var(--text-muted);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bar-cell.bar-focused .bar-scale-label {
+  color: var(--scale-bg);
+}
+
+.beat-row {
+  display: flex;
+  gap: 3px;
+  justify-content: center;
+}
+
+.beat-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--control-border);
+  transition: background 0.08s;
+  cursor: pointer;
+}
+
+.beat-dot:first-child {
+  cursor: default;
+}
+
+.beat-dot.beat-has-chord {
+  background: var(--scale-bg);
+}
+
+.beat-dot.beat-active {
+  background: var(--root-bg);
 }
 
 /* --- Creator footer --- */
